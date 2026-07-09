@@ -31,6 +31,8 @@ import android.os.PowerManager
 import android.os.PowerManager.OnThermalStatusChangedListener
 import android.provider.MediaStore
 import android.util.Log
+import android.util.Rational
+import android.util.Size
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -99,6 +101,7 @@ import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import org.lineageos.aperture.camera.Camera
 import org.lineageos.aperture.ext.aspectRatio
 import org.lineageos.aperture.ext.brightScreen
 import org.lineageos.aperture.ext.camera2CameraControl
@@ -1281,6 +1284,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
     }
 
+    private fun Size.normalizedAspectRatio(): Rational =
+        Rational(maxOf(width, height), minOf(width, height))
+
     private fun takePhoto() {
         // Bail out if a photo is already being taken
         if (cameraState == CameraState.TAKING_PHOTO) {
@@ -1539,6 +1545,43 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
                 CameraController.VIDEO_CAPTURE
             }
+        }
+
+        // CameraX crops photos and videos to the preview's field of view, so match their aspect ratio
+        val targetPreviewRatio = when (cameraMode) {
+            CameraMode.PHOTO -> when (photoAspectRatio) {
+                AspectRatio.RATIO_16_9 -> Rational(16, 9)
+                else -> Rational(4, 3)
+            }
+
+            CameraMode.VIDEO -> camera.getVideoAspectRatio(videoQuality) ?: when (videoQuality) {
+                Quality.HD, Quality.FHD, Quality.UHD -> Rational(16, 9)
+                else -> Rational(4, 3)
+            }
+
+            CameraMode.QR -> null
+        }
+
+        cameraController.previewResolutionSelector = targetPreviewRatio?.let { ratio ->
+            val preferredAspectRatio =
+                if (ratio.toFloat() >= Camera.NATIVE_16_9_ASPECT_RATIO_THRESHOLD) {
+                    AspectRatio.RATIO_16_9
+                } else {
+                    AspectRatio.RATIO_4_3
+                }
+
+            ResolutionSelector.Builder()
+                .setAspectRatioStrategy(
+                    AspectRatioStrategy(
+                        preferredAspectRatio, AspectRatioStrategy.FALLBACK_RULE_AUTO
+                    )
+                )
+                .setResolutionFilter { sizes, _ ->
+                    // Sizes like 1440x1088 also count as 4:3, and SD profiles can be 3:2
+                    // (e.g. 720x480); prefer exact matches to the target output ratio.
+                    sizes.sortedByDescending { it.normalizedAspectRatio() == ratio }
+                }
+                .build()
         }
 
         photoCaptureMode = sharedPreferences.photoCaptureMode.takeIf {

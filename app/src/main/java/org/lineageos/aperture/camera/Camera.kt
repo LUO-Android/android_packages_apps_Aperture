@@ -9,10 +9,14 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.os.Build
 import android.util.Range
+import android.util.Rational
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalZeroShutterLag
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
 import androidx.lifecycle.LiveData
 import org.lineageos.aperture.ext.getSupportedModes
@@ -85,6 +89,15 @@ class Camera(cameraInfo: CameraInfo, model: CameraViewModel) : BaseCamera(camera
         }
 
     val supportsVideoRecording = supportedVideoQualities.isNotEmpty()
+
+    private val videoQualityResolutions = supportedVideoQualities.keys.mapNotNull { quality ->
+        QualitySelector.getResolution(cameraInfo, quality)?.let { quality to it }
+    }.toMap()
+
+    fun getVideoAspectRatio(quality: Quality): Rational? =
+        videoQualityResolutions[quality]?.takeIf { it.width > 0 && it.height > 0 }?.let {
+            Rational(maxOf(it.width, it.height), minOf(it.width, it.height))
+        }
 
     val supportedExtensionModes = model.extensionsManager.getSupportedModes(cameraSelector)
 
@@ -253,5 +266,10 @@ class Camera(cameraInfo: CameraInfo, model: CameraViewModel) : BaseCamera(camera
             CameraMode.VIDEO -> supportsVideoRecording
             else -> true
         }
+    }
+
+    companion object {
+        // Midpoint between 4:3 (1.333) and 16:9 (1.778)
+        internal const val NATIVE_16_9_ASPECT_RATIO_THRESHOLD = 1.55f
     }
 }
