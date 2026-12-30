@@ -733,9 +733,15 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // Attach CameraController to PreviewView
         viewFinder.controller = cameraController
 
-        // Attach CameraController to ScreenFlashView
-        screenFlashView.setController(cameraController)
-        screenFlashView.setScreenFlashWindow(window)
+        // Attach CameraController to ScreenFlashView when front screen flash is enabled
+        if (viewModel.overlayConfiguration.enableFrontFlash &&
+            viewModel.overlayConfiguration.enableScreenFlash
+        ) {
+            screenFlashView.setController(cameraController)
+            screenFlashView.setScreenFlashWindow(window)
+        } else {
+            screenFlashView.isVisible = false
+        }
 
         // Observe torch state
         cameraController.torchState.observe(this) {

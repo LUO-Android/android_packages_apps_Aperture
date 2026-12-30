@@ -108,4 +108,14 @@ class OverlayConfiguration(context: Context) {
      * @see R.bool.config_enableHighResolution
      */
     val enableHighResolution = resources.getBoolean(context, R.bool.config_enableHighResolution)
+
+    /**
+     * @see R.bool.config_enableFrontFlash
+     */
+    val enableFrontFlash = resources.getBoolean(context, R.bool.config_enableFrontFlash)
+
+    /**
+     * @see R.bool.config_enableScreenFlash
+     */
+    val enableScreenFlash = resources.getBoolean(context, R.bool.config_enableScreenFlash)
 }

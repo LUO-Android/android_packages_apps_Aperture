@@ -267,13 +267,19 @@ class Camera(cameraInfo: CameraInfo, model: CameraViewModel) : BaseCamera(camera
     val supportedFlashModes = mutableSetOf(
         FlashMode.OFF,
     ).apply {
-        if (hasFlashUnit) {
+        val frontFlashAllowed =
+            cameraFacing != CameraFacing.FRONT || model.overlayConfiguration.enableFrontFlash
+
+        if (hasFlashUnit && frontFlashAllowed) {
             add(FlashMode.AUTO)
             add(FlashMode.ON)
             add(FlashMode.TORCH)
         }
 
-        if (cameraFacing == CameraFacing.FRONT) {
+        if (cameraFacing == CameraFacing.FRONT &&
+            frontFlashAllowed &&
+            model.overlayConfiguration.enableScreenFlash
+        ) {
             add(FlashMode.SCREEN)
         }
     }
