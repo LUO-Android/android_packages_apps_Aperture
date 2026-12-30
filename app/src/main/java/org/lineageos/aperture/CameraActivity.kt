@@ -89,6 +89,7 @@ import androidx.preference.PreferenceManager
 import coil3.load
 import coil3.request.ErrorResult
 import coil3.request.ImageRequest
+import coil3.request.SuccessResult
 import coil3.request.crossfade
 import coil3.request.error
 import coil3.request.fallback
@@ -292,9 +293,18 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      * Medias captured from secure activity will be stored here
      * NOTE: Order is important, the first element is the newest one.
      */
-    private val secureMediaUris = ArrayDeque<Uri>()
+    private val secureMediaEntries = mutableListOf<Pair<Long, Uri>>()
 
     private var zoomGestureMutex = Mutex()
+    private var inFlightPhotoCaptures = 0
+    private var captureSessionGeneration = 0L
+    private var photoCaptureSequence = 0L
+    private var latestDisplayedCaptureSequence = 0L
+    private var galleryLoadToken = 0L
+    private var hasBoundUseCases = false
+    private var pendingRebind = false
+    private var assistantCaptureHandled = false
+    private var shutterFlashAnimator: ValueAnimator? = null
 
     private val supportedFlashModes: Set<FlashMode>
         get() = cameraMode.supportedFlashModes.intersect(camera.supportedFlashModes)
@@ -449,7 +459,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     private val permissionsGatedCallback = PermissionsGatedCallback(this) {
-        bindCameraUseCases()
+        if (!hasBoundUseCases || canRestartCamera()) {
+            pendingRebind = false
+            bindCameraUseCases()
+        } else {
+            pendingRebind = true
+        }
     }
 
     private val locationPermissionsRequestLauncher = registerForActivityResult(
@@ -634,6 +649,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         cameraSoundsUtils = CameraSoundsUtils(sharedPreferences)
 
         // Initialize camera mode and facing
+        assistantCaptureHandled =
+            savedInstanceState?.getBoolean(KEY_ASSISTANT_CAPTURE_HANDLED, false) ?: false
+        cameraState = CameraState.IDLE
+        videoRecording = null
         cameraMode = overrideInitialCameraMode() ?: sharedPreferences.lastCameraMode
         initialCameraFacing = sharedPreferences.lastCameraFacing
 
@@ -807,9 +826,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     previewBlurView.isVisible = false
 
                     // Issue capture if requested via assistant
-                    if ((launchedViaVoiceIntent || assistantIntent?.cameraOpenOnly != null)
-                        && assistantIntent?.cameraOpenOnly != true
+                    if (!assistantCaptureHandled &&
+                        (launchedViaVoiceIntent || assistantIntent?.cameraOpenOnly != null) &&
+                        assistantIntent?.cameraOpenOnly != true
                     ) {
+                        assistantCaptureHandled = true
                         shutterButton.performClick()
                     }
                 }
@@ -880,10 +901,18 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         shutterButton.setOnClickListener {
             // Shutter animation
             when (cameraMode) {
-                CameraMode.PHOTO -> startShutterAnimation(ShutterAnimation.PhotoCapture)
+                CameraMode.PHOTO -> {
+                    if (!canTakePhoto()) {
+                        return@setOnClickListener
+                    }
+                    startShutterAnimation(ShutterAnimation.PhotoCapture)
+                }
+
                 CameraMode.VIDEO -> {
                     if (countDownView.cancelCountDown()) {
                         startShutterAnimation(ShutterAnimation.VideoEnd)
+                        updateShutterButtonState()
+                        consumePendingRebindIfIdle()
                         return@setOnClickListener
                     }
                     if (cameraState == CameraState.IDLE) {
@@ -1020,6 +1049,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     }
                 )
             )
+            updateShutterButtonState()
         }
 
         // Observe grid mode
@@ -1070,12 +1100,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     TimerMode.ON_10S -> R.string.timer_10
                 }
             )
+            updateShutterButtonState()
         }
 
         // Observe photo capture mode
         viewModel.photoCaptureMode.observe(this) {
             // Update secondary bar buttons
             updateSecondaryTopBarButtons()
+            updateShutterButtonState()
         }
 
         // Observe photo aspect ratio
@@ -1122,6 +1154,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     else -> R.string.effect_none
                 }
             )
+            updateShutterButtonState()
         }
 
         // Observe video quality
@@ -1200,6 +1233,17 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         permissionsGatedCallbackOnStart.runAfterPermissionsCheck()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        assistantCaptureHandled = false
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_ASSISTANT_CAPTURE_HANDLED, assistantCaptureHandled)
+    }
+
     override fun onResume() {
         super.onResume()
 
@@ -1243,6 +1287,20 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         unregisterReceiver(batteryBroadcastReceiver)
 
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        countDownView.cancelCountDown()
+        handler.removeCallbacksAndMessages(null)
+        shutterFlashAnimator?.cancel()
+        shutterFlashAnimator = null
+        captureSessionGeneration++
+        inFlightPhotoCaptures = 0
+        pendingRebind = false
+        hasBoundUseCases = false
+        videoRecording?.stop()
+        videoRecording = null
+        super.onDestroy()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?) = when (capturePreviewLayout.isVisible) {
@@ -1298,14 +1356,88 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private fun Size.normalizedAspectRatio(): Rational =
         Rational(maxOf(width, height), minOf(width, height))
 
+    private fun maxInFlightPhotoCaptures(): Int {
+        val currentFlashMode = viewModel.flashMode.value ?: FlashMode.AUTO
+        val currentTimerMode = viewModel.timerMode.value ?: TimerMode.OFF
+        val currentPhotoEffect = viewModel.photoEffect.value ?: ExtensionMode.NONE
+        val currentCaptureMode =
+            viewModel.photoCaptureMode.value ?: ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+        val extensionActive =
+            currentCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
+                    currentPhotoEffect != ExtensionMode.NONE
+        val isSingleCapture = viewModel.inSingleCaptureMode.value ?: false
+        if (isSingleCapture ||
+            currentTimerMode != TimerMode.OFF ||
+            (assistantIntent?.timerDurationSeconds ?: 0) > 0 ||
+            extensionActive ||
+            currentFlashMode == FlashMode.ON ||
+            currentFlashMode == FlashMode.SCREEN
+        ) {
+            return 1
+        }
+
+        return MAX_IN_FLIGHT_PHOTO_CAPTURES
+    }
+
+    private fun canTakePhoto(): Boolean {
+        if (!hasBoundUseCases) {
+            return false
+        }
+        val state = viewModel.cameraState.value ?: return false
+        return viewModel.cameraMode.value == CameraMode.PHOTO &&
+                !countDownView.isVisible &&
+                (state == CameraState.IDLE || state == CameraState.TAKING_PHOTO) &&
+                inFlightPhotoCaptures < maxInFlightPhotoCaptures()
+    }
+
+    private fun updateShutterButtonState() {
+        shutterButton.isEnabled = when (viewModel.cameraMode.value) {
+            CameraMode.PHOTO -> canTakePhoto()
+            CameraMode.VIDEO -> true
+            CameraMode.QR, null -> false
+        }
+    }
+
+    private fun consumePendingRebindIfIdle() {
+        if (pendingRebind && canRestartCamera() && !isDestroyed &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
+            pendingRebind = false
+            bindCameraUseCases()
+        }
+    }
+
     private fun takePhoto() {
-        // Bail out if a photo is already being taken
-        if (cameraState == CameraState.TAKING_PHOTO) {
+        // Bail out if capture queue is full or camera is not ready
+        if (!canTakePhoto()) {
             return
         }
 
+        val requestGeneration = captureSessionGeneration
+        val requestSeq = ++photoCaptureSequence
+        var slotReleased = false
+
+        fun releaseCaptureSlot(consumeRebind: Boolean = true) {
+            if (slotReleased) {
+                return
+            }
+            slotReleased = true
+            if (requestGeneration != captureSessionGeneration) {
+                return
+            }
+            inFlightPhotoCaptures = (inFlightPhotoCaptures - 1).coerceAtLeast(0)
+            if (inFlightPhotoCaptures == 0 && cameraState == CameraState.TAKING_PHOTO) {
+                cameraState = CameraState.IDLE
+            }
+            updateShutterButtonState()
+            if (consumeRebind) {
+                consumePendingRebindIfIdle()
+            }
+        }
+
+        inFlightPhotoCaptures++
         cameraState = CameraState.TAKING_PHOTO
-        shutterButton.isEnabled = false
+        updateShutterButtonState()
 
         val photoOutputStream = if (singleCaptureMode) {
             ByteArrayOutputStream(SINGLE_CAPTURE_PHOTO_BUFFER_INITIAL_SIZE_BYTES)
@@ -1329,48 +1461,62 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         // Set up image capture listener, which is triggered after photo has
         // been taken
-        cameraController.takePicture(
-            outputOptions,
-            ContextCompat.getMainExecutor(this),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onCaptureStarted() {
-                    cameraSoundsUtils.playShutterClick()
-                    viewFinder.foreground = ColorDrawable(Color.BLACK)
-                    ValueAnimator.ofInt(0, 255, 0).apply {
-                        addUpdateListener { anim ->
-                            viewFinder.foreground.alpha = anim.animatedValue as Int
+        try {
+            cameraController.takePicture(
+                outputOptions,
+                ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onCaptureStarted() {
+                        if (requestGeneration != captureSessionGeneration || isDestroyed) {
+                            return
                         }
-                    }.start()
-                }
+                        cameraSoundsUtils.playShutterClick()
+                        shutterFlashAnimator?.cancel()
+                        viewFinder.foreground = ColorDrawable(Color.BLACK)
+                        shutterFlashAnimator = ValueAnimator.ofInt(0, 255, 0).apply {
+                            addUpdateListener { anim ->
+                                viewFinder.foreground.alpha = anim.animatedValue as Int
+                            }
+                            start()
+                        }
+                    }
 
-                override fun onError(exc: ImageCaptureException) {
-                    Log.e(LOG_TAG, "Photo capture failed: ${exc.message}", exc)
-                    cameraState = CameraState.IDLE
-                    shutterButton.isEnabled = true
-                }
+                    override fun onError(exc: ImageCaptureException) {
+                        Log.e(LOG_TAG, "Photo capture failed: ${exc.message}", exc)
+                        releaseCaptureSlot()
+                    }
 
-                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    Log.d(LOG_TAG, "Photo capture succeeded: ${output.savedUri}")
-                    cameraState = CameraState.IDLE
-                    shutterButton.isEnabled = true
-                    if (!singleCaptureMode) {
-                        onCapturedMedia(output.savedUri)
-                        output.savedUri?.let {
-                            BroadcastUtils.broadcastNewPicture(this@CameraActivity, it)
+                    override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                        Log.d(LOG_TAG, "Photo capture succeeded: ${output.savedUri}")
+                        val matchesGeneration = requestGeneration == captureSessionGeneration
+                        releaseCaptureSlot(consumeRebind = false)
+                        if (!singleCaptureMode) {
+                            output.savedUri?.let {
+                                BroadcastUtils.broadcastNewPicture(this@CameraActivity, it)
+                            }
+                            if (!isDestroyed) {
+                                onCapturedMedia(output.savedUri, requestSeq)
+                            }
+                        } else if (!isDestroyed && matchesGeneration) {
+                            output.savedUri?.let {
+                                openCapturePreview(it, MediaType.PHOTO)
+                            }
+                            photoOutputStream?.use {
+                                openCapturePreview(
+                                    ByteArrayInputStream(photoOutputStream.toByteArray())
+                                )
+                            }
                         }
-                    } else {
-                        output.savedUri?.let {
-                            openCapturePreview(it, MediaType.PHOTO)
-                        }
-                        photoOutputStream?.use {
-                            openCapturePreview(
-                                ByteArrayInputStream(photoOutputStream.toByteArray())
-                            )
+                        if (matchesGeneration) {
+                            consumePendingRebindIfIdle()
                         }
                     }
                 }
-            }
-        )
+            )
+        } catch (exc: Exception) {
+            Log.e(LOG_TAG, "Photo capture submission failed: ${exc.message}", exc)
+            releaseCaptureSlot()
+        }
     }
 
     private fun captureVideo() {
@@ -1396,8 +1542,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         // Play shutter sound
         val delayTime = if (cameraSoundsUtils.playStartVideoRecording()) 500L else 0L
+        val recordGeneration = captureSessionGeneration
+        val isSingleCapture = singleCaptureMode
 
         handler.postDelayed({
+            if (recordGeneration != captureSessionGeneration || isDestroyed || !hasBoundUseCases ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            ) {
+                if (recordGeneration == captureSessionGeneration && !isDestroyed &&
+                    cameraState == CameraState.PRE_RECORDING_VIDEO
+                ) {
+                    cameraState = CameraState.IDLE
+                    startShutterAnimation(ShutterAnimation.VideoEnd)
+                    consumePendingRebindIfIdle()
+                }
+                return@postDelayed
+            }
+
             // Start recording
             videoRecording = cameraController.startRecording(
                 outputOptions,
@@ -1406,40 +1567,66 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             ) {
                 when (it) {
                     is VideoRecordEvent.Start -> runOnUiThread {
+                        if (recordGeneration != captureSessionGeneration || isDestroyed) {
+                            return@runOnUiThread
+                        }
                         cameraState = CameraState.RECORDING_VIDEO
                         startVideoRecordingStateAnimation(VideoRecordingStateAnimation.Init)
                     }
 
                     is VideoRecordEvent.Pause -> runOnUiThread {
+                        if (recordGeneration != captureSessionGeneration || isDestroyed) {
+                            return@runOnUiThread
+                        }
                         cameraState = CameraState.RECORDING_VIDEO_PAUSED
                         startVideoRecordingStateAnimation(VideoRecordingStateAnimation.ResumeToPause)
                     }
 
                     is VideoRecordEvent.Resume -> runOnUiThread {
+                        if (recordGeneration != captureSessionGeneration || isDestroyed) {
+                            return@runOnUiThread
+                        }
                         cameraState = CameraState.RECORDING_VIDEO
                         startVideoRecordingStateAnimation(VideoRecordingStateAnimation.PauseToResume)
                     }
 
                     is VideoRecordEvent.Status -> runOnUiThread {
+                        if (recordGeneration != captureSessionGeneration || isDestroyed) {
+                            return@runOnUiThread
+                        }
                         videoDuration = it.recordingStats.recordedDurationNanos
                     }
 
                     is VideoRecordEvent.Finalize -> {
-                        runOnUiThread {
-                            startShutterAnimation(ShutterAnimation.VideoEnd)
-                        }
                         cameraSoundsUtils.playStopVideoRecording()
-                        if (it.error != VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
+                        val hasValidOutput =
+                            it.error != VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA &&
+                                    it.outputResults.outputUri != Uri.EMPTY
+                        if (hasValidOutput) {
                             Log.d(LOG_TAG, "Video capture succeeded: ${it.outputResults.outputUri}")
-                            if (!singleCaptureMode) {
-                                onCapturedMedia(it.outputResults.outputUri)
+                            if (!isSingleCapture) {
                                 BroadcastUtils.broadcastNewVideo(this, it.outputResults.outputUri)
-                            } else {
-                                openCapturePreview(it.outputResults.outputUri, MediaType.VIDEO)
                             }
                         }
-                        cameraState = CameraState.IDLE
-                        videoRecording = null
+                        runOnUiThread {
+                            val matchesGeneration =
+                                recordGeneration == captureSessionGeneration && !isDestroyed
+                            if (matchesGeneration) {
+                                startShutterAnimation(ShutterAnimation.VideoEnd)
+                                cameraState = CameraState.IDLE
+                                videoRecording = null
+                            }
+                            if (hasValidOutput && !isDestroyed) {
+                                if (!isSingleCapture) {
+                                    onCapturedMedia(it.outputResults.outputUri)
+                                } else if (matchesGeneration) {
+                                    openCapturePreview(it.outputResults.outputUri, MediaType.VIDEO)
+                                }
+                            }
+                            if (matchesGeneration) {
+                                consumePendingRebindIfIdle()
+                            }
+                        }
                     }
                 }
             }
@@ -1449,7 +1636,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     /**
      * Check if we can reinitialize the camera use cases
      */
-    private fun canRestartCamera() = cameraState == CameraState.IDLE && !countDownView.isVisible
+    private fun canRestartCamera() =
+        viewModel.cameraState.value == CameraState.IDLE &&
+                inFlightPhotoCaptures == 0 &&
+                !countDownView.isVisible
 
     /**
      * Rebind cameraProvider use cases
@@ -1459,8 +1649,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         previewBlurView.freeze()
         previewBlurView.isVisible = true
 
-        // Unbind previous use cases
+        // Unbind previous use cases and invalidate any previous capture callbacks
         cameraController.unbind()
+        hasBoundUseCases = false
+        captureSessionGeneration++
+        inFlightPhotoCaptures = 0
+        pendingRebind = false
 
         cameraState = CameraState.IDLE
 
@@ -1513,12 +1707,39 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
 
             CameraMode.PHOTO -> {
+                val targetRatio = when (photoAspectRatio) {
+                    AspectRatio.RATIO_16_9 -> Rational(16, 9)
+                    else -> Rational(4, 3)
+                }
+                val targetRatioFloat = targetRatio.toFloat()
                 cameraController.imageCaptureResolutionSelector = ResolutionSelector.Builder()
                     .setAspectRatioStrategy(
                         AspectRatioStrategy(
                             photoAspectRatio, AspectRatioStrategy.FALLBACK_RULE_AUTO
                         )
                     )
+                    .setResolutionFilter { sizes, _ ->
+                        val (inBucket, outOfBucket) = sizes.partition { size ->
+                            abs(size.normalizedAspectRatio().toFloat() - targetRatioFloat) <=
+                                    ASPECT_RATIO_BUCKET_TOLERANCE
+                        }
+                        val maxBucketArea =
+                            inBucket.maxOfOrNull { it.width.toLong() * it.height.toLong() }
+                                ?: return@setResolutionFilter sizes
+                        val minExactArea = (maxBucketArea * EXACT_RATIO_MIN_AREA_RATIO).toLong()
+                        val hasNearMaxExactSize = inBucket.any { size ->
+                            size.normalizedAspectRatio() == targetRatio &&
+                                    size.width.toLong() * size.height.toLong() >= minExactArea
+                        }
+                        if (hasNearMaxExactSize) {
+                            inBucket.sortedByDescending { size ->
+                                size.normalizedAspectRatio() == targetRatio &&
+                                        size.width.toLong() * size.height.toLong() >= minExactArea
+                            } + outOfBucket
+                        } else {
+                            sizes
+                        }
+                    }
                     .setAllowedResolutionMode(
                         if (viewModel.overlayConfiguration.enableHighResolution) {
                             ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
@@ -1625,6 +1846,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         // Bind camera controller to lifecycle
         cameraController.bindToLifecycle(this)
+        hasBoundUseCases = true
 
         // Observe camera state
         camera.cameraState.observe(this) { cameraState ->
@@ -1834,6 +2056,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         lensSelectorLayout.setCamera(
             camera, viewModel.getCameras(cameraMode, camera.cameraFacing)
         )
+        updateShutterButtonState()
     }
 
     /**
@@ -1965,6 +2188,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
             flipCameraButton.isInvisible =
                 cameraMode == CameraMode.QR || cameraState.isRecordingVideo
+            updateShutterButtonState()
         }
     }
 
@@ -2204,6 +2428,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
 
             galleryButtonUri = uri
+            val loadToken = ++galleryLoadToken
 
             // When keyguard is unlocked, we want media from MediaStore, else we only trust the
             // ones coming from the capture
@@ -2219,18 +2444,30 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     error(R.drawable.ic_image)
                     fallback(R.drawable.ic_image)
                     listener(object : ImageRequest.Listener {
+                        override fun onSuccess(request: ImageRequest, result: SuccessResult) {
+                            super.onSuccess(request, result)
+                            if (galleryLoadToken == loadToken) {
+                                galleryButtonPreviewImageView.isVisible = true
+                                galleryButtonIconImageView.isVisible = false
+                            }
+                        }
+
                         override fun onError(request: ImageRequest, result: ErrorResult) {
                             super.onError(request, result)
 
                             Log.e(LOG_TAG, "Failed to load gallery button icon", result.throwable)
 
-                            galleryButtonPreviewImageView.isVisible = false
-                            galleryButtonIconImageView.isVisible = true
+                            if (galleryLoadToken == loadToken) {
+                                galleryButtonPreviewImageView.isVisible = false
+                                galleryButtonIconImageView.isVisible = true
+                            }
                         }
 
                         override fun onCancel(request: ImageRequest) {
-                            galleryButtonPreviewImageView.isVisible = false
-                            galleryButtonIconImageView.isVisible = true
+                            if (galleryLoadToken == loadToken) {
+                                galleryButtonPreviewImageView.isVisible = false
+                                galleryButtonIconImageView.isVisible = true
+                            }
                             super.onCancel(request)
                         }
                     })
@@ -2268,20 +2505,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
 
             if (keyguardManager.isKeyguardLocked) {
+                val urisSnapshot = synchronized(secureMediaEntries) {
+                    secureMediaEntries.map { it.second }
+                }
                 // In this state the only thing we can do is launch a secure review intent
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                    && secureMediaUris.isNotEmpty()
+                    && urisSnapshot.isNotEmpty()
                 ) {
                     val intent = Intent(
-                        MediaStore.ACTION_REVIEW_SECURE, secureMediaUris.first()
+                        MediaStore.ACTION_REVIEW_SECURE, urisSnapshot.first()
                     ).apply {
                         flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-                        if (secureMediaUris.size > 1) {
+                        if (urisSnapshot.size > 1) {
                             clipData = ClipData.newUri(
-                                contentResolver, null, secureMediaUris[1]
+                                contentResolver, null, urisSnapshot[1]
                             ).apply {
-                                for (i in 2 until secureMediaUris.size) {
-                                    addItem(contentResolver, ClipData.Item(secureMediaUris[i]))
+                                for (i in 2 until urisSnapshot.size) {
+                                    addItem(contentResolver, ClipData.Item(urisSnapshot[i]))
                                 }
                             }
                         }
@@ -2418,14 +2658,28 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             return
         }
 
+        val timerGeneration = captureSessionGeneration
         shutterButton.isEnabled = cameraMode == CameraMode.VIDEO
 
         countDownView.onPreviewAreaChanged(Rect().apply {
             viewFinder.getGlobalVisibleRect(this)
         })
         countDownView.startCountDown(timerModeSeconds) {
-            shutterButton.isEnabled = true
+            if (timerGeneration != captureSessionGeneration || isDestroyed || !hasBoundUseCases ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            ) {
+                if (timerGeneration == captureSessionGeneration && !isDestroyed) {
+                    if (cameraMode == CameraMode.VIDEO && cameraState == CameraState.IDLE) {
+                        startShutterAnimation(ShutterAnimation.VideoEnd)
+                    }
+                    updateShutterButtonState()
+                    consumePendingRebindIfIdle()
+                }
+                return@startCountDown
+            }
+            updateShutterButtonState()
             runnable()
+            consumePendingRebindIfIdle()
         }
     }
 
@@ -2535,14 +2789,26 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      * can be passed to the gallery for viewing without unlocking the device. However, if the
      * keyguard is no longer locked, clear any existing URIs, and do not add this one.
      */
-    private fun onCapturedMedia(item: Uri?) {
-        updateGalleryButton(item, true)
+    private fun onCapturedMedia(item: Uri?, captureSeq: Long? = null) {
+        val effectiveSeq = captureSeq ?: ++photoCaptureSequence
+        val shouldUpdateThumbnail = effectiveSeq >= latestDisplayedCaptureSequence
+        if (shouldUpdateThumbnail) {
+            latestDisplayedCaptureSequence = effectiveSeq
+            updateGalleryButton(item, true)
+        }
 
-        if (!keyguardManager.isKeyguardLocked) {
-            secureMediaUris.clear()
-        } else {
-            item?.let {
-                secureMediaUris.addFirst(it)
+        synchronized(secureMediaEntries) {
+            if (!keyguardManager.isKeyguardLocked) {
+                secureMediaEntries.clear()
+            } else {
+                item?.let { uri ->
+                    val insertIndex = secureMediaEntries.indexOfFirst { it.first < effectiveSeq }
+                    if (insertIndex < 0) {
+                        secureMediaEntries.add(effectiveSeq to uri)
+                    } else {
+                        secureMediaEntries.add(insertIndex, effectiveSeq to uri)
+                    }
+                }
             }
         }
     }
@@ -2553,9 +2819,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      */
     private fun updateSecureMediaUris(keyguardLocked: Boolean) {
         if (!keyguardLocked) {
-            secureMediaUris.clear()
+            synchronized(secureMediaEntries) {
+                secureMediaEntries.clear()
+            }
         } else {
-            secureMediaUris.removeIf { !MediaStoreUtils.fileExists(this, it) }
+            val snapshot = synchronized(secureMediaEntries) {
+                secureMediaEntries.toList()
+            }
+            val missingUris = snapshot.filter { !MediaStoreUtils.fileExists(this, it.second) }
+                .map { it.second }
+                .toSet()
+            if (missingUris.isNotEmpty()) {
+                synchronized(secureMediaEntries) {
+                    secureMediaEntries.removeIf { it.second in missingUris }
+                }
+            }
         }
     }
 
@@ -2692,6 +2970,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         private const val MSG_ON_PINCH_TO_ZOOM = 3
 
         private const val SINGLE_CAPTURE_PHOTO_BUFFER_INITIAL_SIZE_BYTES = 8 * 1024 * 1024 // 8 MiB
+        private const val MAX_IN_FLIGHT_PHOTO_CAPTURES = 2
+        private const val EXACT_RATIO_MIN_AREA_RATIO = 0.95
+        private const val ASPECT_RATIO_BUCKET_TOLERANCE = 0.05f
+        private const val KEY_ASSISTANT_CAPTURE_HANDLED = "assistant_capture_handled"
 
         // We need to return something small enough so as not to overwhelm Binder. 1MB is the
         // per-process limit across all transactions. Camera2 sets a max pixel count of 51200.
