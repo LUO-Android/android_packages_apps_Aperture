@@ -102,7 +102,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.lineageos.aperture.camera.Camera
-import org.lineageos.aperture.ext.aspectRatio
 import org.lineageos.aperture.ext.brightScreen
 import org.lineageos.aperture.ext.camera2CameraControl
 import org.lineageos.aperture.ext.colorCorrectionAberrationMode
@@ -112,6 +111,7 @@ import org.lineageos.aperture.ext.flashMode
 import org.lineageos.aperture.ext.forceTorchHelpShown
 import org.lineageos.aperture.ext.getHardwareKeyAction
 import org.lineageos.aperture.ext.getHardwareKeyInvert
+import org.lineageos.aperture.ext.getPhotoAspectRatio
 import org.lineageos.aperture.ext.hotPixelMode
 import org.lineageos.aperture.ext.lastCameraFacing
 import org.lineageos.aperture.ext.lastCameraMode
@@ -140,6 +140,7 @@ import org.lineageos.aperture.ext.setFrameRate
 import org.lineageos.aperture.ext.setHotPixelMode
 import org.lineageos.aperture.ext.setNoiseReductionMode
 import org.lineageos.aperture.ext.setPadding
+import org.lineageos.aperture.ext.setPhotoAspectRatio
 import org.lineageos.aperture.ext.setShadingMode
 import org.lineageos.aperture.ext.setVideoStabilizationMode
 import org.lineageos.aperture.ext.shadingMode
@@ -646,7 +647,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // Restore settings from shared preferences
         gridMode = sharedPreferences.lastGridMode
         timerMode = sharedPreferences.timerMode
-        photoAspectRatio = sharedPreferences.aspectRatio
         photoEffect = sharedPreferences.photoEffect
         videoQuality = sharedPreferences.videoQuality
         videoFrameRate = sharedPreferences.videoFrameRate
@@ -687,6 +687,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             noCamera()
             return
         }
+
+        // Restore per-camera aspect ratio after camera selection
+        photoAspectRatio = sharedPreferences.getPhotoAspectRatio(
+            camera.cameraId, camera.cameraFacing, camera.defaultPhotoAspectRatio
+        )
 
         // Setup window insets
         ViewCompat.setOnApplyWindowInsetsListener(mainLayout) { _, windowInsets ->
@@ -1479,6 +1484,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
         }
 
+        // Load per-camera photo aspect ratio (derived from native sensor ratio when unset)
+        photoAspectRatio = sharedPreferences.getPhotoAspectRatio(
+            camera.cameraId, camera.cameraFacing, camera.defaultPhotoAspectRatio
+        )
+
         // Fallback to ExtensionMode.NONE if necessary
         if (!camera.supportsExtensionMode(photoEffect)) {
             photoEffect = ExtensionMode.NONE
@@ -1963,7 +1973,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             else -> AspectRatio.RATIO_4_3
         }
 
-        sharedPreferences.aspectRatio = photoAspectRatio
+        sharedPreferences.setPhotoAspectRatio(camera.cameraId, photoAspectRatio)
 
         bindCameraUseCases()
     }

@@ -45,6 +45,27 @@ class Camera(cameraInfo: CameraInfo, model: CameraViewModel) : BaseCamera(camera
     val exposureCompensationRange: Range<Int> = cameraInfo.exposureState.exposureCompensationRange
     private val hasFlashUnit = cameraInfo.hasFlashUnit()
 
+    /**
+     * Default photo aspect ratio derived from the sensor's native active array so wide sensors
+     * (e.g. 16:9 front sensors) capture full resolution by default instead of cropping to 4:3.
+     */
+    val defaultPhotoAspectRatio: Int = run {
+        val activeArray = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE
+        )
+        if (activeArray != null && activeArray.width() > 0 && activeArray.height() > 0) {
+            val longSide = maxOf(activeArray.width(), activeArray.height()).toFloat()
+            val shortSide = minOf(activeArray.width(), activeArray.height()).toFloat()
+            if (longSide / shortSide >= NATIVE_16_9_ASPECT_RATIO_THRESHOLD) {
+                AspectRatio.RATIO_16_9
+            } else {
+                AspectRatio.RATIO_4_3
+            }
+        } else {
+            AspectRatio.RATIO_4_3
+        }
+    }
+
     private val physicalCameras = cameraInfo.physicalCameraInfos.map {
         PhysicalCamera(it)
     }

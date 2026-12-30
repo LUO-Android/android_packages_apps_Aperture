@@ -273,24 +273,38 @@ internal var SharedPreferences.timerMode: TimerMode
 
 // Aspect ratio
 private const val ASPECT_RATIO_KEY = "aspect_ratio"
+private const val ASPECT_RATIO_KEY_PREFIX = "aspect_ratio_"
 private const val ASPECT_RATIO_DEFAULT = "4_3"
 
-internal var SharedPreferences.aspectRatio: Int
-    get() = when (getString(ASPECT_RATIO_KEY, ASPECT_RATIO_DEFAULT)) {
+internal fun SharedPreferences.getPhotoAspectRatio(
+    cameraId: String,
+    cameraFacing: CameraFacing,
+    defaultAspectRatio: Int,
+): Int {
+    val stored = getString("$ASPECT_RATIO_KEY_PREFIX$cameraId", null) ?: if (
+        cameraFacing != CameraFacing.FRONT && contains(ASPECT_RATIO_KEY)
+    ) {
+        getString(ASPECT_RATIO_KEY, null)
+    } else {
+        null
+    }
+    return when (stored) {
         "4_3" -> AspectRatio.RATIO_4_3
         "16_9" -> AspectRatio.RATIO_16_9
-        else -> AspectRatio.RATIO_4_3
+        else -> defaultAspectRatio
     }
-    set(value) = edit {
-        putString(
-            ASPECT_RATIO_KEY, when (value) {
-                AspectRatio.RATIO_4_3 -> "4_3"
-                AspectRatio.RATIO_16_9 -> "16_9"
-                // Default to 4:3
-                else -> ASPECT_RATIO_DEFAULT
-            }
-        )
-    }
+}
+
+internal fun SharedPreferences.setPhotoAspectRatio(cameraId: String, value: Int) = edit {
+    putString(
+        "$ASPECT_RATIO_KEY_PREFIX$cameraId", when (value) {
+            AspectRatio.RATIO_4_3 -> "4_3"
+            AspectRatio.RATIO_16_9 -> "16_9"
+            // Default to 4:3
+            else -> ASPECT_RATIO_DEFAULT
+        }
+    )
+}
 
 // Bright screen
 private const val BRIGHT_SCREEN_KEY = "bright_screen"
