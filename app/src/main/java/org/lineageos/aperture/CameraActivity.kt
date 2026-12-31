@@ -708,9 +708,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         // Restore per-camera aspect ratio after camera selection
-        photoAspectRatio = sharedPreferences.getPhotoAspectRatio(
-            camera.cameraId, camera.cameraFacing, camera.defaultPhotoAspectRatio
-        )
+        photoAspectRatio = resolvePhotoAspectRatio(camera)
 
         // Setup window insets
         ViewCompat.setOnApplyWindowInsetsListener(mainLayout) { _, windowInsets ->
@@ -980,7 +978,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             val cameraMode = it ?: return@observe
 
             // Update secondary top bar buttons
-            aspectRatioButton.isVisible = cameraMode != CameraMode.VIDEO
             videoQualityButton.isVisible = cameraMode == CameraMode.VIDEO
             videoFrameRateButton.isVisible = cameraMode == CameraMode.VIDEO
             videoDynamicRangeButton.isVisible = cameraMode == CameraMode.VIDEO
@@ -1356,6 +1353,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private fun Size.normalizedAspectRatio(): Rational =
         Rational(maxOf(width, height), minOf(width, height))
 
+    private fun isPhotoAspectRatioLocked(targetCamera: Camera = camera): Boolean =
+        targetCamera.cameraFacing == CameraFacing.FRONT &&
+                viewModel.overlayConfiguration.lockFrontCameraNativeAspectRatio
+
+    private fun resolvePhotoAspectRatio(targetCamera: Camera = camera): Int =
+        if (isPhotoAspectRatioLocked(targetCamera)) {
+            targetCamera.defaultPhotoAspectRatio
+        } else {
+            sharedPreferences.getPhotoAspectRatio(
+                targetCamera.cameraId,
+                targetCamera.cameraFacing,
+                targetCamera.defaultPhotoAspectRatio
+            )
+        }
+
     private fun maxInFlightPhotoCaptures(): Int {
         val currentFlashMode = viewModel.flashMode.value ?: FlashMode.AUTO
         val currentTimerMode = viewModel.timerMode.value ?: TimerMode.OFF
@@ -1684,10 +1696,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
         }
 
-        // Load per-camera photo aspect ratio (derived from native sensor ratio when unset)
-        photoAspectRatio = sharedPreferences.getPhotoAspectRatio(
-            camera.cameraId, camera.cameraFacing, camera.defaultPhotoAspectRatio
-        )
+        // Load per-camera photo aspect ratio (derived from native/max JPEG ratio when unset or locked)
+        photoAspectRatio = resolvePhotoAspectRatio(camera)
 
         // Fallback to ExtensionMode.NONE if necessary
         if (!camera.supportsExtensionMode(photoEffect)) {
@@ -2163,6 +2173,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 supportedFlashModes.size != 1 || supportedFlashModes.first() != FlashMode.OFF
             flashButton.isEnabled =
                 cameraState == CameraState.IDLE || cameraMode == CameraMode.VIDEO
+            aspectRatioButton.isVisible =
+                cameraMode == CameraMode.PHOTO && !isPhotoAspectRatioLocked(camera)
             effectButton.isVisible = cameraMode == CameraMode.PHOTO &&
                     photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
                     camera.supportedExtensionModes.size > 1
@@ -2193,7 +2205,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     private fun cycleAspectRatio() {
-        if (!canRestartCamera()) {
+        if (!canRestartCamera() || isPhotoAspectRatioLocked()) {
             return
         }
 

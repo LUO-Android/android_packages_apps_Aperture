@@ -5,6 +5,7 @@
 
 package org.lineageos.aperture.camera
 
+import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.os.Build
@@ -46,23 +47,48 @@ class Camera(cameraInfo: CameraInfo, model: CameraViewModel) : BaseCamera(camera
     private val hasFlashUnit = cameraInfo.hasFlashUnit()
 
     /**
-     * Default photo aspect ratio derived from the sensor's native active array so wide sensors
-     * (e.g. 16:9 front sensors) capture full resolution by default instead of cropping to 4:3.
+     * Default photo aspect ratio derived from the camera's highest-resolution JPEG output
+     * (falling back to the sensor's native active array) so wide sensors (e.g. 16:9 front
+     * sensors) capture full resolution by default instead of cropping to 4:3.
      */
     val defaultPhotoAspectRatio: Int = run {
-        val activeArray = camera2CameraInfo.getCameraCharacteristic(
-            CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE
+        val streamConfigMap = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
         )
-        if (activeArray != null && activeArray.width() > 0 && activeArray.height() > 0) {
-            val longSide = maxOf(activeArray.width(), activeArray.height()).toFloat()
-            val shortSide = minOf(activeArray.width(), activeArray.height()).toFloat()
+        val jpegSizes = buildList {
+            streamConfigMap?.getOutputSizes(ImageFormat.JPEG)?.let { addAll(it) }
+            if (model.overlayConfiguration.enableHighResolution &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+            ) {
+                streamConfigMap?.getHighResolutionOutputSizes(ImageFormat.JPEG)?.let { addAll(it) }
+            }
+        }
+        val maxJpegSize = jpegSizes
+            .filter { it.width > 0 && it.height > 0 }
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+        if (maxJpegSize != null) {
+            val longSide = maxOf(maxJpegSize.width, maxJpegSize.height).toFloat()
+            val shortSide = minOf(maxJpegSize.width, maxJpegSize.height).toFloat()
             if (longSide / shortSide >= NATIVE_16_9_ASPECT_RATIO_THRESHOLD) {
                 AspectRatio.RATIO_16_9
             } else {
                 AspectRatio.RATIO_4_3
             }
         } else {
-            AspectRatio.RATIO_4_3
+            val activeArray = camera2CameraInfo.getCameraCharacteristic(
+                CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE
+            )
+            if (activeArray != null && activeArray.width() > 0 && activeArray.height() > 0) {
+                val longSide = maxOf(activeArray.width(), activeArray.height()).toFloat()
+                val shortSide = minOf(activeArray.width(), activeArray.height()).toFloat()
+                if (longSide / shortSide >= NATIVE_16_9_ASPECT_RATIO_THRESHOLD) {
+                    AspectRatio.RATIO_16_9
+                } else {
+                    AspectRatio.RATIO_4_3
+                }
+            } else {
+                AspectRatio.RATIO_4_3
+            }
         }
     }
 

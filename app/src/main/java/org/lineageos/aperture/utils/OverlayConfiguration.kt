@@ -118,4 +118,10 @@ class OverlayConfiguration(context: Context) {
      * @see R.bool.config_enableScreenFlash
      */
     val enableScreenFlash = resources.getBoolean(context, R.bool.config_enableScreenFlash)
+
+    /**
+     * @see R.bool.config_lockFrontCameraNativeAspectRatio
+     */
+    val lockFrontCameraNativeAspectRatio =
+        resources.getBoolean(context, R.bool.config_lockFrontCameraNativeAspectRatio)
 }

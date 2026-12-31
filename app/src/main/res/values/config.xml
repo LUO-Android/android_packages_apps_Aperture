@@ -90,4 +90,7 @@
 
     <!-- Enable screen flash for front-facing cameras. -->
     <bool name="config_enableScreenFlash">true</bool>
+
+    <!-- Lock front-facing cameras to their native/max-resolution photo aspect ratio. -->
+    <bool name="config_lockFrontCameraNativeAspectRatio">false</bool>
 </resources>
