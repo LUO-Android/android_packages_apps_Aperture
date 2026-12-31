@@ -2661,9 +2661,15 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         val timerGeneration = captureSessionGeneration
         shutterButton.isEnabled = cameraMode == CameraMode.VIDEO
 
-        countDownView.onPreviewAreaChanged(Rect().apply {
-            viewFinder.getGlobalVisibleRect(this)
-        })
+        countDownView.onPreviewAreaChanged(
+            if (countDownView.width > 0 && countDownView.height > 0) {
+                Rect(0, 0, countDownView.width, countDownView.height)
+            } else {
+                Rect().apply {
+                    viewFinder.getGlobalVisibleRect(this)
+                }
+            }
+        )
         countDownView.startCountDown(timerModeSeconds) {
             if (timerGeneration != captureSessionGeneration || isDestroyed || !hasBoundUseCases ||
                 !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
